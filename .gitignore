@@ -13,3 +13,4 @@ __pycache__/
 .pio/
 .vscode/
 build/
+graphify-out/
