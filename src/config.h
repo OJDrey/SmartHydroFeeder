@@ -95,7 +95,7 @@ constexpr float REFILL_MIN_RISE_PERCENT = 1.0f;       // за 10 с рівень
 constexpr unsigned long REFILL_COOLDOWN_MS = 10UL * 60UL * 1000UL;
 constexpr unsigned long REFILL_POLL_MS = 500;          // як часто міряти рівень під час доливу
 constexpr int FLOAT_ACTIVE_LEVEL = HIGH;              // поплавок ZP2508 розмикальний: вода вгорі -> контакт
-                                                      // розімкнений, R5 тягне до 3V3. Обрив дроту теж = "повно",
+                                                      // розімкнений, R3 тягне до 3V3. Обрив дроту теж = "повно",
                                                       // тож насос зупиниться, а не переллє
 
 // Ваги (HX711)

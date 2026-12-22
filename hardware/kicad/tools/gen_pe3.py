@@ -194,7 +194,7 @@ def write_sch(path, rows):
             o.append(text(row[1], (xs[1] + xs[2]) / 2, base, just="bottom"))
             continue
         _, refs, name, qty, note = row
-        o.append(text(refs, xs[0] + 1.5, base))
+        o.append(text(refs, xs[0] + 1.5, base, size=TEXT if len(refs) < 8 else 2.5))
         o.append(text(name, xs[1] + 1.5, base))
         o.append(text(str(qty), (xs[2] + xs[3]) / 2, base, just="bottom"))
         if note:

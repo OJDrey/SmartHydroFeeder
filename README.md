@@ -11,7 +11,7 @@
 | `wokwi.toml`, `diagram.json` | Симуляція в Wokwi для VS Code |
 | `bot_v5.py` | Telegram-бот на Python: пересилає дані з MQTT у Telegram і приймає команди |
 | `.env.example` | Шаблон налаштувань бота |
-| `hardware/kicad/` | Схема електрична принципова (Е3) і перелік елементів (ПЕ3) у KiCad 10, PDF для друку |
+| `hardware/kicad/` | Схема електрична принципова (Е3) і перелік елементів (ПЕ3) у KiCad 10, PDF для друку. Показано варіант із тензодатчиком (`esp32dev_scale`), без HC-SR04 |
 
 Обмін даними: ESP32 ⇄ MQTT-брокер ⇄ Python-бот ⇄ Telegram.
 
