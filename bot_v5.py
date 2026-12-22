@@ -5,7 +5,9 @@
 """
 import json
 import logging
+import math
 import os
+import queue
 import sys
 import threading
 import time
@@ -14,8 +16,9 @@ from functools import wraps
 
 import paho.mqtt.client as mqtt
 import telebot
+from telebot.apihelper import ApiTelegramException
 
-from bot_storage import Storage, compute_stats, format_stats, render_chart
+from bot_storage import Storage, compute_stats, format_stats, period_start, render_chart
 
 # Секрети читаються з файлу .env поруч зі скриптом (або зі змінних середовища).
 # Шаблон: .env.example. Сам .env не можна нікуди викладати.
@@ -33,7 +36,7 @@ MQTT_SERVER = os.environ.get("MQTT_SERVER", "broker.hivemq.com")
 MQTT_USERNAME = os.environ.get("MQTT_USERNAME", "")
 MQTT_PASSWORD = os.environ.get("MQTT_PASSWORD", "")
 # Хмарний брокер з логіном працює через TLS (8883); відкритий — без шифрування (1883)
-MQTT_TLS = os.environ.get("MQTT_TLS", "1" if MQTT_USERNAME else "0") == "1"
+MQTT_TLS = os.environ.get("MQTT_TLS", "1" if MQTT_USERNAME else "0").strip().lower() in ("1", "true", "yes", "on")
 MQTT_PORT = int(os.environ.get("MQTT_PORT", "8883" if MQTT_TLS else "1883"))
 DB_PATH = os.environ.get("DB_PATH", os.path.join(BASE_DIR, "smarthydrofeeder.db"))
 
@@ -46,6 +49,18 @@ ALLOWED_CHATS = {CHAT_ID.strip()} | {
 }
 
 TOPIC = f"smartfeeder/{DEVICE_ID}"
+
+# Команда, що пролежала в Telegram довше (бот був вимкнений), не виконується:
+# інакше після запуску бота старий /refill несподівано увімкнув би насос
+COMMAND_MAX_AGE_S = 120
+# Сповіщення чекають у черзі, поки Telegram недоступний. Черга в пам'яті: перезапуск бота її очищує
+OUTBOX_SIZE = 200
+RETRY_MIN_S = 2
+RETRY_MAX_S = 60
+LATE_AFTER_S = 60  # доставлене пізніше отримує позначку з часом події
+# Межі інтервалу з прошивки (config.h). Значення поза ними пристрій ігнорує без повідомлення
+INTERVAL_MIN_MIN = 0.1
+INTERVAL_MAX_MIN = 10080
 
 # Консоль Windows за замовчуванням у cp1251 і не може вивести емодзі з повідомлень
 for stream in (sys.stdout, sys.stderr):
@@ -67,16 +82,84 @@ except AttributeError:
 
 # ---------- Допоміжне ----------
 
+outbox = queue.Queue(maxsize=OUTBOX_SIZE)  # (текст, час створення)
+
+
 def send(text):
-    """Повідомлення власнику. Помилка мережі Telegram не повинна зупиняти потік MQTT."""
-    try:
-        bot.send_message(CHAT_ID, text)
-    except Exception as e:  # telebot кидає різні винятки мережі та API
-        log.warning("Не вдалося надіслати повідомлення: %s", e)
+    """Ставить повідомлення власнику в чергу. Потік MQTT не чекає на Telegram."""
+    item = (text, time.time())
+    while True:
+        try:
+            outbox.put_nowait(item)
+            return
+        except queue.Full:
+            try:
+                old, _ = outbox.get_nowait()  # нові події важливіші за найстаріші
+                log.error("Черга сповіщень переповнена, відкинуто: %s", old)
+            except queue.Empty:
+                pass
+
+
+def retry_delay(error, attempt):
+    """Пауза перед повторною спробою, с. None — повторювати немає сенсу."""
+    if isinstance(error, ApiTelegramException):
+        if error.error_code == 429:  # Telegram сам каже, скільки чекати
+            return error.result_json.get("parameters", {}).get("retry_after", RETRY_MAX_S)
+        if error.error_code < 500:  # неправильний токен чи chat_id, бота заблоковано
+            return None
+    return min(RETRY_MIN_S * 2 ** min(attempt, 10), RETRY_MAX_S)
+
+
+def deliver(text, created):
+    """Надсилає повідомлення, повторюючи спроби, доки Telegram не відповість. True, якщо доставлено."""
+    attempt = 0
+    while True:
+        late = time.time() - created > LATE_AFTER_S
+        try:
+            bot.send_message(CHAT_ID, f"⌛ Із запізненням, подія {fmt_time(created)}\n{text}" if late else text)
+            return True
+        except Exception as e:  # telebot кидає різні винятки мережі та API
+            delay = retry_delay(e, attempt)
+            reason = str(e).replace(TOKEN, "***")  # помилки мережі містять URL запиту з токеном
+        if delay is None:
+            log.error("Telegram відхилив повідомлення, повтору не буде: %s", reason)
+            return False
+        log.warning("Не вдалося надіслати повідомлення, повтор через %s с: %s", delay, reason)
+        time.sleep(delay)
+        attempt += 1
+
+
+def outbox_loop():
+    while True:
+        deliver(*outbox.get())
 
 
 def publish_cmd(payload):
-    client.publish(f"{TOPIC}/cmd", json.dumps(payload))
+    """Надсилає команду пристрою. False, якщо немає зв'язку з брокером.
+
+    QoS 0 навмисно: з QoS 1 paho зберіг би команду і виконав її пізніше, після відновлення зв'язку.
+    """
+    if not client.is_connected():
+        return False
+    return client.publish(f"{TOPIC}/cmd", json.dumps(payload)).rc == mqtt.MQTT_ERR_SUCCESS
+
+
+def send_request(message, payload, text):
+    """Надсилає команду пристрою і чесно відповідає, чи вона пішла.
+
+    Застарілі команди відкидаються, крім зупинки насоса: вона безпечна і має діяти завжди.
+    """
+    age = time.time() - message.date
+    if age > COMMAND_MAX_AGE_S and "refill_stop" not in payload:
+        log.warning("Пропущено застарілу команду (%.0f с): %s", age, message.text)
+        bot.reply_to(message, "⌛ Команда застаріла і не виконана. Надішліть її ще раз. "
+                              "Якщо це повторюється, перевірте годинник комп'ютера з ботом")
+        return
+    if publish_cmd(payload):
+        bot.reply_to(message, text)
+    else:
+        log.warning("Команду не надіслано, немає зв'язку з MQTT: %s", payload)
+        bot.reply_to(message, "❌ Немає зв'язку з MQTT-брокером. Команду НЕ надіслано, спробуйте пізніше")
 
 
 def event_time(j):
@@ -101,15 +184,16 @@ def owner_only(handler):
     return wrapper
 
 
-def command_arg(message, cast=float):
-    """Перший аргумент команди або None, якщо його немає чи він некоректний."""
+def command_arg(message):
+    """Перший аргумент команди як число або None, якщо його немає чи він некоректний."""
     parts = message.text.split()
     if len(parts) < 2:
         return None
     try:
-        return cast(parts[1].replace(",", "."))
+        value = float(parts[1].replace(",", "."))
     except ValueError:
         return None
+    return value if math.isfinite(value) else None  # float() приймає "nan" та "inf", а JSON — ні
 
 
 # ---------- Повідомлення від пристрою ----------
@@ -175,6 +259,19 @@ def on_connect(client, userdata, flags, rc, properties=None):  # сигнату�
         client.subscribe(f"{TOPIC}/{sub}")
 
 
+def on_connect_fail(client, userdata):
+    # paho повторює спроби сам; без цього запису неправильна адреса чи збій TLS лишилися б непомітними
+    log.error("Не вдалося підключитися до MQTT %s:%d, повторюю", MQTT_SERVER, MQTT_PORT)
+
+
+def store(save, *args):
+    """Запис у базу. Її збій не повинен завадити сповіщенню дійти до власника."""
+    try:
+        save(*args)
+    except Exception:
+        log.exception("Не вдалося записати в базу")
+
+
 def on_message(client, userdata, msg):
     # Retained-повідомлення — це збережена брокером стара копія, а не нова подія
     if msg.retain or not msg.payload:
@@ -191,24 +288,24 @@ def on_message(client, userdata, msg):
 
     kind = msg.topic.rsplit("/", 1)[-1]
     device = j.get("device_id", DEVICE_ID)
-    ts = event_time(j)
 
     try:
+        ts = event_time(j)
         if kind == "measure":
-            storage.add_measurement(ts, device, j.get("source"), j.get("volume_ml"),
-                                    j.get("level_percent"), j.get("dist_cm"))
+            store(storage.add_measurement, ts, device, j.get("source"), j.get("volume_ml"),
+                  j.get("level_percent"), j.get("dist_cm"))
             # Автоматичні заміри лише зберігаються, щоб не засипати чат повідомленнями
             if j.get("source") != "auto":
                 send(format_measure_message(j))
 
         elif kind == "alert":
-            storage.add_event(ts, device, "alert", j.get("triggered_by"))
+            store(storage.add_event, ts, device, "alert", j.get("triggered_by"))
             title = "🚨 Автоматичний замір: низький рівень води!" if j.get("triggered_by") == "auto" else "🚨 Тривога"
             send(title + "\n" + format_measure_message(j))
 
         elif kind == "refill":
             event = j.get("event", "?")
-            storage.add_event(ts, device, "refill", event)
+            store(storage.add_event, ts, device, "refill", event)
             text = REFILL_MESSAGES.get(event, f"Долив: {event}")
             if j.get("level_percent") is not None:
                 text += f"\n💧 Рівень: {j['level_percent']:.1f}%"
@@ -221,23 +318,11 @@ def on_message(client, userdata, msg):
 
         elif kind == "error":
             err = j.get("error", "Unknown error")
-            storage.add_event(ts, device, "error", err)
+            store(storage.add_event, ts, device, "error", err)
             send(f"❗️ Помилка пристрою {device}:\n{err}\n⏱ {fmt_time(ts)}")
     except Exception:
         # Збій обробки одного повідомлення не повинен зупиняти отримання наступних
         log.exception("Помилка обробки повідомлення %s", msg.topic)
-
-
-client.on_connect = on_connect
-client.on_message = on_message
-if MQTT_USERNAME:
-    client.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD)
-if MQTT_TLS:
-    # Сертифікат брокера перевіряється за системним сховищем кореневих сертифікатів
-    client.tls_set()
-log.info("MQTT %s:%d (%s)", MQTT_SERVER, MQTT_PORT, "TLS" if MQTT_TLS else "без шифрування")
-client.connect(MQTT_SERVER, MQTT_PORT, 60)
-client.loop_start()
 
 
 def heartbeat_loop():
@@ -250,7 +335,19 @@ def heartbeat_loop():
         time.sleep(10)
 
 
-threading.Thread(target=heartbeat_loop, daemon=True).start()
+def start_mqtt():
+    client.on_connect = on_connect
+    client.on_connect_fail = on_connect_fail
+    client.on_message = on_message
+    if MQTT_USERNAME:
+        client.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD)
+    if MQTT_TLS:
+        # Сертифікат брокера перевіряється за системним сховищем кореневих сертифікатів
+        client.tls_set()
+    log.info("MQTT %s:%d (%s)", MQTT_SERVER, MQTT_PORT, "TLS" if MQTT_TLS else "без шифрування")
+    # На відміну від connect(), недоступний під час запуску брокер не зупиняє бота
+    client.connect_async(MQTT_SERVER, MQTT_PORT, 60)
+    client.loop_start()
 
 
 # ---------- Команди ----------
@@ -276,17 +373,16 @@ def help_cmd(message):
 @bot.message_handler(commands=["measure"])
 @owner_only
 def measure(message):
-    publish_cmd({"measure": True})
-    bot.reply_to(message, "Запит на вимірювання надіслано")
+    send_request(message, {"measure": True}, "Запит на вимірювання надіслано")
 
 
 @bot.message_handler(commands=["stats"])
 @owner_only
 def stats_cmd(message):
     period = "day" if "day" in message.text.lower() or "доб" in message.text.lower() else "week"
-    seconds = 86400 if period == "day" else 7 * 86400
-    rows = storage.measurements(DEVICE_ID, time.time() - seconds)
-    stats = compute_stats(rows, period, datetime.now())
+    now = datetime.now()
+    rows = storage.measurements(DEVICE_ID, period_start(period, now).timestamp())
+    stats = compute_stats(rows, period, now)
     text = format_stats(stats)
     chart = render_chart(stats) if stats.samples >= 2 else None
     if chart:
@@ -302,33 +398,29 @@ def set_height(message):
     if h is None:
         bot.reply_to(message, "Використання: /setheight 20.0")
         return
-    publish_cmd({"set_height": h})
-    bot.reply_to(message, f"Запит надіслано: висота {h} см")
+    send_request(message, {"set_height": h}, f"Запит надіслано: висота {h} см")
 
 
 @bot.message_handler(commands=["autoon"])
 @owner_only
 def auto_on(message):
-    publish_cmd({"auto_enabled": True})
-    bot.reply_to(message, "Автоматичні вимірювання УВІМКНЕНО")
+    send_request(message, {"auto_enabled": True}, "Запит надіслано: увімкнути автоматичні вимірювання")
 
 
 @bot.message_handler(commands=["autooff"])
 @owner_only
 def auto_off(message):
-    publish_cmd({"auto_enabled": False})
-    bot.reply_to(message, "Автоматичні вимірювання ВИМКНЕНО")
+    send_request(message, {"auto_enabled": False}, "Запит надіслано: вимкнути автоматичні вимірювання")
 
 
 @bot.message_handler(commands=["interval"])
 @owner_only
 def interval_cmd(message):
     m = command_arg(message)
-    if m is None:
-        bot.reply_to(message, "Використання: /interval 10  (в хвилинах)")
+    if m is None or not INTERVAL_MIN_MIN <= m <= INTERVAL_MAX_MIN:
+        bot.reply_to(message, f"Використання: /interval 10  (в хвилинах, від {INTERVAL_MIN_MIN} до {INTERVAL_MAX_MIN})")
         return
-    publish_cmd({"set_interval_min": m})
-    bot.reply_to(message, f"Запит надіслано: інтервал {m} хв")
+    send_request(message, {"set_interval_min": m}, f"Запит надіслано: інтервал {m} хв")
 
 
 @bot.message_handler(commands=["capacity"])
@@ -338,15 +430,13 @@ def capacity_cmd(message):
     if ml is None:
         bot.reply_to(message, "Використання: /capacity 500  (в мілілітрах)")
         return
-    publish_cmd({"set_capacity_ml": ml})
-    bot.reply_to(message, f"Запит надіслано: об'єм пляшки {ml:.0f} мл")
+    send_request(message, {"set_capacity_ml": ml}, f"Запит надіслано: об'єм пляшки {ml:.0f} мл")
 
 
 @bot.message_handler(commands=["tare"])
 @owner_only
 def tare_cmd(message):
-    publish_cmd({"tare": True})
-    bot.reply_to(message, "Запит на тарування надіслано. На вагах має стояти ПОРОЖНЯ пляшка")
+    send_request(message, {"tare": True}, "Запит на тарування надіслано. На вагах має стояти ПОРОЖНЯ пляшка")
 
 
 @bot.message_handler(commands=["calibrate"])
@@ -356,39 +446,41 @@ def calibrate_cmd(message):
     if g is None:
         bot.reply_to(message, "Використання: /calibrate 200  (вага вантажу в грамах; спершу /tare)")
         return
-    publish_cmd({"calibrate_g": g})
-    bot.reply_to(message, f"Запит на калібрування надіслано: вантаж {g:.0f} г")
+    send_request(message, {"calibrate_g": g}, f"Запит на калібрування надіслано: вантаж {g:.0f} г")
 
 
 @bot.message_handler(commands=["refill"])
 @owner_only
 def refill_cmd(message):
-    publish_cmd({"refill": True})
-    bot.reply_to(message, "Запит на долив надіслано")
+    send_request(message, {"refill": True}, "Запит на долив надіслано")
 
 
 @bot.message_handler(commands=["stop"])
 @owner_only
 def stop_cmd(message):
-    publish_cmd({"refill_stop": True})
-    bot.reply_to(message, "Запит на зупинку насоса надіслано")
+    send_request(message, {"refill_stop": True}, "Запит на зупинку насоса надіслано")
 
 
 @bot.message_handler(commands=["refillon"])
 @owner_only
 def refill_on(message):
-    publish_cmd({"refill_auto": True})
-    bot.reply_to(message, "Автодолив УВІМКНЕНО")
+    send_request(message, {"refill_auto": True}, "Запит надіслано: увімкнути автодолив")
 
 
 @bot.message_handler(commands=["refilloff"])
 @owner_only
 def refill_off(message):
-    publish_cmd({"refill_auto": False})
-    bot.reply_to(message, "Автодолив ВИМКНЕНО")
+    send_request(message, {"refill_auto": False}, "Запит надіслано: вимкнути автодолив")
 
 
-if __name__ == "__main__":
+def main():
+    start_mqtt()
+    threading.Thread(target=heartbeat_loop, daemon=True).start()
+    threading.Thread(target=outbox_loop, daemon=True).start()
     log.info("Telegram bot running, база даних: %s", DB_PATH)
     # infinity_polling сам перепідключається після збоїв мережі, на відміну від polling()
     bot.infinity_polling(timeout=20, long_polling_timeout=20)
+
+
+if __name__ == "__main__":
+    main()

@@ -117,23 +117,35 @@ def _bucket_start(dt, period):
     return dt.replace(hour=0, minute=0, second=0, microsecond=0)
 
 
+def _bucket_starts(period, now):
+    if period == "day":
+        step, count = timedelta(hours=1), 24
+    else:
+        step, count = timedelta(days=1), 7
+    last = _bucket_start(now, period)
+    return [last - step * i for i in range(count - 1, -1, -1)]
+
+
+def period_start(period, now):
+    """Початок періоду = початок першого стовпця графіка, щоб підсумок і графік збігалися."""
+    return _bucket_starts(period, now)[0]
+
+
 def compute_stats(rows, period, now):
     """rows — результат Storage.measurements(); period — "day" (за годинами) або "week" (за днями).
 
     now — поточний момент (datetime, місцевий час), задає межі графіка.
     """
+    starts = _bucket_starts(period, now)
+    since = starts[0].timestamp()
+    rows = [r for r in rows if r[0] >= since]
+
     use_volume = any(r[1] is not None for r in rows)
     unit = "мл" if use_volume else "%"
     noise = NOISE_ML if use_volume else NOISE_PERCENT
     samples = [(ts, vol if use_volume else pct) for ts, vol, pct in rows]
     samples = [(ts, v) for ts, v in samples if v is not None]
 
-    if period == "day":
-        step, count = timedelta(hours=1), 24
-    else:
-        step, count = timedelta(days=1), 7
-    last = _bucket_start(now, period)
-    starts = [last - step * i for i in range(count - 1, -1, -1)]
     totals = {s: 0.0 for s in starts}
 
     events = consumption_events(samples, noise)
@@ -166,7 +178,7 @@ def format_stats(stats):
     lines.append(f"Спожито: {stats.total:.0f} {stats.unit}")
     if stats.avg_daily is not None:
         lines.append(f"Середнє за добу: {stats.avg_daily:.0f} {stats.unit}")
-    else:
+    elif stats.period == "week":  # для доби середнє збігалося б зі "Спожито"
         lines.append(f"Середнє за добу: даних лише за {stats.span_hours:.1f} год")
     if stats.current is not None:
         lines.append(f"Зараз у пляшці: {stats.current:.0f} {stats.unit}")
@@ -177,16 +189,16 @@ def format_stats(stats):
 def render_chart(stats):
     """PNG-графік споживання (bytes) або None, якщо matplotlib не встановлено."""
     try:
-        import matplotlib
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
+        from matplotlib.figure import Figure
     except ImportError:
         return None
 
     labels = [s.strftime("%H") if stats.period == "day" else s.strftime("%d.%m") for s, _ in stats.buckets]
     values = [v for _, v in stats.buckets]
 
-    fig, ax = plt.subplots(figsize=(8, 4), dpi=120)
+    # Figure напряму, без pyplot: він не потокобезпечний, а telebot виконує команди в кількох потоках
+    fig = Figure(figsize=(8, 4), dpi=120)
+    ax = fig.subplots()
     # Стовпці за номерами позицій, а підписи окремо: інакше matplotlib пише в лог
     # попередження, що рядки "09", "10" схожі на числа
     positions = list(range(len(values)))
@@ -205,5 +217,4 @@ def render_chart(stats):
 
     buf = io.BytesIO()
     fig.savefig(buf, format="png")
-    plt.close(fig)
     return buf.getvalue()

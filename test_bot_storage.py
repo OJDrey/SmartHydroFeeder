@@ -65,6 +65,20 @@ class ComputeStatsTest(unittest.TestCase):
         self.assertEqual(stats.unit, "%")
         self.assertAlmostEqual(stats.total, 10.0)
 
+    def test_total_matches_chart(self):
+        # Вимір до початку першого стовпця не має потрапляти в підсумок
+        for period, back in (("week", timedelta(days=7)), ("day", timedelta(hours=24))):
+            start = NOW - back
+            rows = [(ts(start + timedelta(minutes=m)), v, v) for m, v in ((1, 80.0), (20, 60.0), (600, 50.0), (1200, 45.0))]
+            stats = compute_stats(rows, period, NOW)
+            self.assertAlmostEqual(stats.total, 5.0)
+            self.assertAlmostEqual(sum(v for _, v in stats.buckets), stats.total)
+
+    def test_day_has_no_average_line(self):
+        rows = [(ts(NOW - timedelta(hours=3)), 300.0, 60.0), (ts(NOW - timedelta(hours=1)), 290.0, 58.0)]
+        self.assertNotIn("Середнє", format_stats(compute_stats(rows, "day", NOW)))
+        self.assertIn("Середнє", format_stats(compute_stats(rows, "week", NOW)))
+
     def test_too_few_samples_message(self):
         stats = compute_stats([(ts(NOW), 300.0, 60.0)], "week", NOW)
         self.assertIn("замало даних", format_stats(stats))
