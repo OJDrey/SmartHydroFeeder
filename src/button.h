@@ -13,6 +13,7 @@ class Button {
   void begin();
   ButtonEvent poll(unsigned long now);  // викликати в кожному loop()
   bool isPressed() const;               // миттєвий стан без антибрязкоту
+  void ignoreCurrentPress();            // це натискання вже оброблено (зупинило насос)
 
  private:
   uint8_t pin_;
@@ -22,4 +23,5 @@ class Button {
   int stableState_ = HIGH;
   unsigned long lastChange_ = 0;
   unsigned long pressStart_ = 0;
+  bool ignore_ = false;
 };

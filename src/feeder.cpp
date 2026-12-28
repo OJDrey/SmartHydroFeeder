@@ -2,17 +2,20 @@
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
+#include <esp_system.h>
 
 #include <refill_controller.h>
 
 #include "buzzer.h"
 #include "config.h"
 #include "net.h"
+#include "pump.h"
 #include "screen.h"
 #include "settings.h"
 
 namespace {
 LevelSensor* sensor = nullptr;
+Button* button = nullptr;
 Buzzer buzzer(Pins::BUZZER);
 RefillController refill(RefillConfig{
     Config::REFILL_START_PERCENT,
@@ -24,8 +27,8 @@ RefillController refill(RefillConfig{
 });
 unsigned long lastRefillPoll = 0;
 unsigned long lastMeasure = 0;
+unsigned long lastLevelCheck = 0;  // будь-який замір, зокрема перевірка для автодоливу
 unsigned long botLastSeen = 0;
-unsigned long lastBotErrorAt = 0;
 bool waitingForDouble = false;
 unsigned long doubleClickDeadline = 0;
 
@@ -63,11 +66,16 @@ void publishError(const char* message) {
   Net::publish("error", doc);
 }
 
+// Підтвердження зміненого налаштування: бот показує його власнику
+void publishSetting(JsonDocument& doc) {
+  addHeader(doc);
+  Net::publish("setting", doc);
+}
+
 void publishParam(const SensorParam& p) {
   JsonDocument doc;
-  addHeader(doc);
   doc[p.key] = *p.value;
-  Net::publish("setting", doc);
+  publishSetting(doc);
 }
 
 void publishMeasurement(const LevelReading& r, bool isAuto) {
@@ -121,12 +129,11 @@ void stepParam(int direction) {
   publishParam(p);
 }
 
-void checkBot(unsigned long now) {
-  if (botLastSeen == 0 || now - botLastSeen <= Config::BOT_TIMEOUT_MS) return;
-  if (lastBotErrorAt != 0 && now - lastBotErrorAt <= Config::BOT_ERROR_REPEAT_MS) return;
-  Serial.println("Telegram bot not responding");
-  publishError("Telegram bot not responding");
-  lastBotErrorAt = now;
+// Стан бота показуємо на екрані. Надсилати "бот не відповідає" через MQTT немає сенсу:
+// це повідомлення отримує лише сам бот, тобто воно доходило тільки тоді, коли було хибним.
+void updateStatus() {
+  bool botOnline = Net::mqttConnected() && botLastSeen != 0 && millis() - botLastSeen <= Config::BOT_TIMEOUT_MS;
+  Screen::setStatus(botOnline, refill.state() == RefillState::Error);
 }
 
 void logStatus(unsigned long now) {
@@ -143,6 +150,12 @@ bool floatHigh() { return digitalRead(Pins::FLOAT_SW) == Config::FLOAT_ACTIVE_LE
 
 LevelSample sampleFrom(const LevelReading& r) { return {r.ok, r.percent, floatHigh()}; }
 
+LevelReading readLevel() {
+  lastLevelCheck = millis();
+  refill.setTarget(min(Config::REFILL_TARGET_PERCENT, sensor->maxPercent()));
+  return sensor->read();
+}
+
 const char* refillEventName(RefillEvent e) {
   switch (e) {
     case RefillEvent::Started: return "started";
@@ -153,13 +166,15 @@ const char* refillEventName(RefillEvent e) {
     case RefillEvent::DryRun: return "dry_run";
     case RefillEvent::Timeout: return "timeout";
     case RefillEvent::SensorError: return "sensor_error";
+    case RefillEvent::Stalled: return "stalled";
     default: return "none";
   }
 }
 
 // Насос, екран, зумер і повідомлення в Telegram за подією автомата
 void handleRefillEvent(RefillEvent e, float percent) {
-  digitalWrite(Pins::PUMP, refill.pumpOn() ? HIGH : LOW);
+  if (e == RefillEvent::Started) Pump::start();
+  else if (!refill.pumpOn()) Pump::stop();
   if (e == RefillEvent::None) return;
 
   const char* name = refillEventName(e);
@@ -203,36 +218,67 @@ void handleRefillEvent(RefillEvent e, float percent) {
       Screen::showError("Refill: sensor error");
       buzzer.beep(3, 400, 200);
       break;
+    case RefillEvent::Stalled:
+      Screen::showError("Refill: device stalled");
+      buzzer.beep(3, 400, 200);
+      break;
     default:
       break;
   }
 }
 
-// Під час доливу рівень міряється часто, а поплавок — у кожному loop()
-void pollRefill(unsigned long now) {
-  if (!refill.pumpOn()) return;
-  if (floatHigh()) {
-    LevelSample s = {false, 0.0f, true};
-    handleRefillEvent(refill.update(now, s, settings.refillAuto), NAN);
-    return;
+// Насос уже вимкнув захист (src/pump.cpp): узгодити з ним автомат і повідомити власника
+bool handlePumpTrip() {
+  RefillEvent reason;
+  switch (Pump::takeTrip()) {
+    case PumpTrip::Float: reason = RefillEvent::FloatStop; break;
+    case PumpTrip::Button:
+      reason = RefillEvent::Stopped;
+      button->ignoreCurrentPress();  // щоб відпускання кнопки не запустило ще й замір
+      break;
+    case PumpTrip::Timeout: reason = RefillEvent::Timeout; break;
+    case PumpTrip::Stalled: reason = RefillEvent::Stalled; break;
+    default: return false;
   }
-  if (now - lastRefillPoll < Config::REFILL_POLL_MS) return;
-  lastRefillPoll = now;
+  handleRefillEvent(refill.interrupt(millis(), reason), NAN);
+  return true;
+}
 
-  LevelReading r = sensor->read();
-  RefillEvent e = refill.update(now, sampleFrom(r), settings.refillAuto);
+// Під час доливу рівень міряється часто; поплавок і кнопку перевіряє захист насоса.
+// Час для автомата беремо після заміру: замір триває до 0,5 с, і старе значення now
+// опинилося б "до" щойно записаних подій.
+void pollRefill() {
+  if (handlePumpTrip() || !refill.pumpOn()) return;
+  if (millis() - lastRefillPoll < Config::REFILL_POLL_MS) return;
+  lastRefillPoll = millis();
+
+  LevelReading r = readLevel();
+  if (handlePumpTrip()) return;
+  RefillEvent e = refill.update(millis(), sampleFrom(r), settings.refillAuto);
   if (e == RefillEvent::None) Screen::showRefill(r.percent);
   else handleRefillEvent(e, r.ok ? r.percent : NAN);
 }
 
+// Автодолив не залежить від автозамірів: з /autooff або довгим інтервалом рівень перевіряється без повідомлень
+void checkAutoRefill() {
+  if (settings.autoEnabled && settings.intervalMs <= Config::REFILL_CHECK_MS) return;  // вистачає автозамірів
+  if (!settings.refillAuto || refill.pumpOn() || millis() - lastLevelCheck < Config::REFILL_CHECK_MS) return;
+  LevelReading r = readLevel();
+  if (!r.ok) {
+    publishError(r.error);
+    return;
+  }
+  handleRefillEvent(refill.update(millis(), sampleFrom(r), true), r.percent);
+}
+
 void startRefillManually() {
-  LevelReading r = sensor->read();
+  LevelReading r = readLevel();
   handleRefillEvent(refill.requestStart(millis(), sampleFrom(r)), r.ok ? r.percent : NAN);
 }
 
 // ---------- Команди з Telegram ----------
 
-bool handleParamCommand(JsonDocument& doc) {
+bool handleParamCommand(JsonDocument& doc, JsonDocument& ack) {
   SensorParam p = sensor->param();
   bool changed = false;
   for (const char* key : PARAM_KEYS) {
@@ -245,6 +291,7 @@ bool handleParamCommand(JsonDocument& doc) {
     if (v >= p.min && v <= p.max) {
       *p.value = v;
       Serial.printf("%s updated via MQTT: %.1f %s\n", p.label, v, p.unit);
+      ack[key] = v;
       changed = true;
     } else {
       publishError("Setting value out of range");
@@ -254,6 +301,10 @@ bool handleParamCommand(JsonDocument& doc) {
 }
 
 void handleTare() {
+  if (refill.pumpOn()) {
+    publishError("Stop the refill first");
+    return;
+  }
   if (!sensor->tare()) {
     publishError("Tare failed (not supported or sensor not responding)");
     return;
@@ -267,6 +318,10 @@ void handleTare() {
 }
 
 void handleCalibrate(float knownGrams) {
+  if (refill.pumpOn()) {
+    publishError("Stop the refill first");
+    return;
+  }
   if (!sensor->calibrate(knownGrams)) {
     publishError("Calibration failed (tare first, then put a known weight)");
     return;
@@ -287,11 +342,13 @@ void handleCommand(const uint8_t* payload, unsigned int length) {
     return;
   }
 
-  bool changed = handleParamCommand(doc);
+  JsonDocument ack;
+  bool changed = handleParamCommand(doc, ack);
 
   if (!doc["auto_enabled"].isNull()) {
     settings.autoEnabled = doc["auto_enabled"].as<bool>();
     Serial.printf("Auto mode: %s\n", settings.autoEnabled ? "ON" : "OFF");
+    ack["auto_enabled"] = settings.autoEnabled;
     changed = true;
   }
 
@@ -300,22 +357,28 @@ void handleCommand(const uint8_t* payload, unsigned int length) {
     if (m >= Config::INTERVAL_MIN_MIN && m <= Config::INTERVAL_MAX_MIN) {
       settings.intervalMs = (unsigned long)(m * 60000.0f);
       Serial.printf("Interval set: %.1f min\n", m);
+      ack["interval_min"] = m;
       changed = true;
+    } else {
+      publishError("Setting value out of range");
     }
   }
 
   if (!doc["refill_auto"].isNull()) {
     settings.refillAuto = doc["refill_auto"].as<bool>();
     Serial.printf("Auto refill: %s\n", settings.refillAuto ? "ON" : "OFF");
+    ack["refill_auto"] = settings.refillAuto;
     changed = true;
   }
 
   if (changed) {
     saveSettings();
     Screen::showSettings(sensor->param(), Config::SETTINGS_SCREEN_AFTER_MQTT_MS);
+    publishSetting(ack);
   }
 
-  if (doc["refill_stop"] == true) handleRefillEvent(refill.stop(millis()), NAN);
+  // Вимкнення автодоливу зупиняє і той долив, що вже триває
+  if (doc["refill_stop"] == true || doc["refill_auto"] == false) handleRefillEvent(refill.stop(millis()), NAN);
   if (doc["refill"] == true) startRefillManually();
   if (doc["tare"] == true) handleTare();
   if (!doc["calibrate_g"].isNull()) handleCalibrate(doc["calibrate_g"].as<float>());
@@ -325,25 +388,45 @@ void handleCommand(const uint8_t* payload, unsigned int length) {
 
 namespace Feeder {
 
-void begin(LevelSensor& levelSensor) {
-  sensor = &levelSensor;
+// Після збою автодолив чекає на людину: інакше насос міг би вмикатися після кожного перезапуску
+bool restartedAfterFailure() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_PANIC:
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT:
+    case ESP_RST_BROWNOUT:
+      return true;
+    default:
+      return false;
+  }
+}
+
+void begin(LevelSensor& levelSensor, Button& userButton) {
   // Насос вимикаємо найпершим: до цього пін "висить", і затвор тримає лише резистор на GND
-  pinMode(Pins::PUMP, OUTPUT);
-  digitalWrite(Pins::PUMP, LOW);
-  pinMode(Pins::FLOAT_SW, INPUT);
+  Pump::begin();
+  sensor = &levelSensor;
+  button = &userButton;
   pinMode(Pins::LED, OUTPUT);
   digitalWrite(Pins::LED, LOW);
   buzzer.begin();
-  lastMeasure = millis();
+  lastMeasure = lastLevelCheck = millis();
+  if (restartedAfterFailure() && settings.refillAuto) {
+    refill.lock();
+    publishError("Restarted after failure, auto refill locked");
+  }
 }
 
+bool refilling() { return refill.pumpOn(); }
+
 void measure(bool isAuto) {
+  LevelReading r = readLevel();
+  handlePumpTrip();
   unsigned long now = millis();
-  LevelReading r = sensor->read();
 
   if (!r.ok) {
     Serial.printf("Measure error: %s\n", r.error);
-    publishError("Sensor measure error or out of range");
+    publishError(r.error);
     // Ручний замір: показати помилку, щоб було видно, що кнопка спрацювала
     if (isAuto) lastMeasure = now;
     else Screen::showSensorError(sensor->name(), r.error);
@@ -369,7 +452,8 @@ void measure(bool isAuto) {
 }
 
 void onButton(ButtonEvent event, unsigned long now) {
-  // Будь-яке натискання під час доливу зупиняє насос
+  // Будь-яке натискання під час доливу зупиняє насос. Зазвичай це вже зробив захист
+  if (handlePumpTrip()) return;
   if (refill.pumpOn()) {
     handleRefillEvent(refill.stop(now), NAN);
     return;
@@ -402,15 +486,15 @@ void onButton(ButtonEvent event, unsigned long now) {
 void onMessage(const char* subtopic, const uint8_t* payload, unsigned int length) {
   if (strcmp(subtopic, "bot") == 0) {
     botLastSeen = millis();
-    lastBotErrorAt = 0;
     Serial.println("Bot heartbeat received");
-    Screen::dismissError();
     return;
   }
   if (strcmp(subtopic, "cmd") == 0) handleCommand(payload, length);
 }
 
 void loop(unsigned long now) {
+  Pump::feed();
+
   // Друге натискання не прийшло вчасно: це було одинарне
   if (waitingForDouble && (long)(now - doubleClickDeadline) >= 0) {
     waitingForDouble = false;
@@ -419,9 +503,10 @@ void loop(unsigned long now) {
 
   if (settings.autoEnabled && now - lastMeasure >= settings.intervalMs) measure(true);
 
-  pollRefill(now);
+  checkAutoRefill();
+  pollRefill();
   buzzer.update(now);
-  checkBot(now);
+  updateStatus();
   logStatus(now);
 }
 

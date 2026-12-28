@@ -14,6 +14,8 @@ unsigned long dataUntil = 0;
 unsigned long settingsUntil = 0;
 unsigned long errorUntil = 0;
 int lastLinkState = -1;
+bool statusBotOnline = false;
+bool statusRefillLocked = false;
 
 void beginText() {
   oled.clearDisplay();
@@ -52,6 +54,8 @@ void showMain() {
   // Стан зв'язку показуємо рядком, а не окремим екраном помилки,
   // щоб без мережі пристроєм можна було користуватися
   oled.printf("WiFi:%s MQTT:%s\n", Net::wifiConnected() ? "OK" : "--", Net::mqttConnected() ? "OK" : "--");
+  oled.printf("Bot:%s\n", statusBotOnline ? "OK" : "--");
+  if (statusRefillLocked) oled.println("AUTO REFILL LOCKED");
   oled.display();
 }
 
@@ -134,15 +138,17 @@ void showError(const char* message) {
   errorUntil = millis() + Config::ERROR_SCREEN_MS;
 }
 
-void dismissError() {
-  if (errorUntil != 0) showMain();
+void setStatus(bool botOnline, bool refillLocked) {
+  statusBotOnline = botOnline;  // екран перемалює update(), якщо щось змінилося
+  statusRefillLocked = refillLocked;
 }
 
-void showPortalInfo() {
+void showPortalInfo(const char* apPassword) {
   beginText();
   oled.println("WiFi setup");
   oled.println("Connect phone to:");
   oled.println(Config::AP_NAME);
+  oled.printf("Password: %s\n", apPassword);
   oled.println("Open 192.168.4.1");
   oled.display();
 }
@@ -163,7 +169,8 @@ void showWifiResetDone() {
 
 void update(unsigned long now) {
   // Оновити рядок стану на головному екрані, коли змінився стан зв'язку
-  int linkState = (Net::wifiConnected() ? 1 : 0) + (Net::mqttConnected() ? 2 : 0);
+  int linkState = (Net::wifiConnected() ? 1 : 0) + (Net::mqttConnected() ? 2 : 0) +
+                  (statusBotOnline ? 4 : 0) + (statusRefillLocked ? 8 : 0);
   if (linkState != lastLinkState) {
     lastLinkState = linkState;
     if (currentMode == Mode::Main && errorUntil == 0) showMain();

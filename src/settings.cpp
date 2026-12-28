@@ -22,10 +22,13 @@ constexpr const char* NVS_NAMESPACE = "feeder";
 void loadSettings() {
   // Режим запису: при першому запуску простір імен ще не існує, і read-only begin() пише помилку в лог
   prefs.begin(NVS_NAMESPACE, false);
-  settings.heightCm = prefs.getFloat("height", Config::DEFAULT_HEIGHT_CM);
+  // Межі могли змінитися в новій прошивці, а в NVS лишилося старе значення
+  settings.heightCm = constrain(prefs.getFloat("height", Config::DEFAULT_HEIGHT_CM), Config::HEIGHT_MIN_CM,
+                                Config::HEIGHT_MAX_CM);
   settings.intervalMs = prefs.getULong("interval", Config::DEFAULT_INTERVAL_MS);
   settings.autoEnabled = prefs.getBool("auto", Config::DEFAULT_AUTO_ENABLED);
-  settings.capacityMl = prefs.getFloat("capacity", Config::DEFAULT_CAPACITY_ML);
+  settings.capacityMl = constrain(prefs.getFloat("capacity", Config::DEFAULT_CAPACITY_ML), Config::CAPACITY_MIN_ML,
+                                  Config::CAPACITY_MAX_ML);
   settings.scaleOffset = prefs.getLong("s_offset", 0);
   settings.scaleFactor = prefs.getFloat("s_factor", Config::DEFAULT_SCALE_FACTOR);
   settings.refillAuto = prefs.getBool("refill", Config::DEFAULT_REFILL_AUTO);

@@ -3,8 +3,10 @@ import json
 import logging
 import os
 import queue
+import re
 import time
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -138,6 +140,16 @@ class BotTest(unittest.TestCase):
                                   ({"refill_auto": True}, "Автодолив увімкнено"), ({"set_capacity_ml": 80}, "80 мл")):
             bot_v5.on_message(None, None, mqtt_message("setting", json.dumps(payload)))
             self.assertIn(expected, bot_v5.outbox.get_nowait()[0])
+
+    def test_firmware_texts_are_translated(self):
+        # Тексти в прошивці й боті мають збігатися
+        src = Path(bot_v5.BASE_DIR, "src")
+        code = "".join((src / f).read_text(encoding="utf-8")
+                       for f in ("feeder.cpp", "scale_sensor.cpp", "ultrasonic_sensor.cpp"))
+        errors = set(re.findall(r'(?:publishError\(|r\.error = )"([^"]+)"', code))
+        self.assertEqual(errors, set(bot_v5.ERROR_MESSAGES))
+        events = set(re.findall(r'case RefillEvent::\w+: return "(\w+)"', code))
+        self.assertEqual(events, set(bot_v5.REFILL_MESSAGES))
 
     def test_delayed_device_event_keeps_its_time(self):
         ts = int(time.time()) - 3600

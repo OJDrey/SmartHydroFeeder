@@ -19,9 +19,11 @@ void showRefill(float percent);                         // екран під ч�
 void showLowWater(float percent);
 void showSensorError(const char* sensorName, const char* reason);
 void showError(const char* message);  // тимчасове повідомлення поверх будь-якого екрана
-void dismissError();
 
-void showPortalInfo();
+// Рядки стану на головному екрані: чи відповідає бот і чи заблоковано автодолив після помилки
+void setStatus(bool botOnline, bool refillLocked);
+
+void showPortalInfo(const char* apPassword);
 void showWifiResetPrompt();
 void showWifiResetDone();
 

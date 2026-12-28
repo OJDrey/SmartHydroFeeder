@@ -167,6 +167,37 @@ void test_millis_overflow() {
   ASSERT_EQ(RefillEvent::DryRun, c.update(nearMax + 10000UL, level(15), true));
 }
 
+// ---------- Незалежний захист насоса ----------
+
+void test_interrupt_by_float_is_not_error() {
+  RefillController c(CONFIG);
+  c.update(0, level(15), true);
+  ASSERT_EQ(RefillEvent::FloatStop, c.interrupt(1000, RefillEvent::FloatStop));
+  ASSERT_EQ(RefillState::Idle, c.state());
+  ASSERT_EQ(RefillEvent::None, c.interrupt(1001, RefillEvent::FloatStop));
+}
+
+void test_interrupt_by_stall_blocks_auto_refill() {
+  RefillController c(CONFIG);
+  c.update(0, level(15), true);
+  ASSERT_EQ(RefillEvent::Stalled, c.interrupt(4000, RefillEvent::Stalled));
+  ASSERT_EQ(RefillEvent::None, c.update(4000 + 600000, level(5), true));
+}
+
+void test_lock_until_manual_start() {
+  RefillController c(CONFIG);
+  c.lock();
+  ASSERT_EQ(RefillEvent::None, c.update(0, level(5), true));
+  ASSERT_EQ(RefillEvent::Started, c.requestStart(10, level(5)));
+}
+
+void test_custom_target() {
+  RefillController c(CONFIG);
+  c.setTarget(75);
+  c.update(0, level(15), true);
+  ASSERT_EQ(RefillEvent::Done, c.update(5000, level(75), true));
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_auto_starts_when_level_low);
@@ -187,5 +218,9 @@ int main() {
   RUN_TEST(test_manual_start_when_full);
   RUN_TEST(test_manual_start_with_broken_sensor);
   RUN_TEST(test_millis_overflow);
+  RUN_TEST(test_interrupt_by_float_is_not_error);
+  RUN_TEST(test_interrupt_by_stall_blocks_auto_refill);
+  RUN_TEST(test_lock_until_manual_start);
+  RUN_TEST(test_custom_target);
   return UNITY_END();
 }

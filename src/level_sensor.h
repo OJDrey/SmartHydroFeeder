@@ -32,6 +32,9 @@ class LevelSensor {
   virtual const char* name() const = 0;  // для повідомлень про помилки
   virtual SensorParam param() = 0;
 
+  // Найбільше наповнення, яке датчик здатен надійно виміряти, %
+  virtual float maxPercent() const { return 100.0f; }
+
   // Тарування і калібрування мають сенс лише для ваг
   virtual bool tare() { return false; }
   virtual bool calibrate(float knownGrams) {

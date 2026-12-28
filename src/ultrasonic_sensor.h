@@ -14,6 +14,7 @@ class UltrasonicSensor : public LevelSensor {
   LevelReading read() override;
   const char* name() const override { return "HC-SR04"; }
   SensorParam param() override;
+  float maxPercent() const override;
 
  private:
   float measureDistanceCm();  // NAN, якщо відлуння не прийшло

@@ -4,6 +4,7 @@
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <WiFiManager.h>
+#include <outbox.h>
 
 #include "ca_certs.h"
 #include "config.h"
@@ -13,8 +14,22 @@ WiFiClient plainClient;
 WiFiClientSecure tlsClient;  // шифроване з'єднання з перевіркою сертифіката брокера
 PubSubClient mqtt;
 Net::MessageHandler messageHandler = nullptr;
-void (*portalCallback)() = nullptr;
+void (*portalCallback)(const char*) = nullptr;
+char apPassword[9];
 String topicPrefix;  // "smartfeeder/<DEVICE_ID>/"
+Outbox outbox(Config::OUTBOX_SIZE);
+unsigned long connectedAt = 0;
+unsigned long lastStatusAt = 0;
+
+// Retained-статус пристрою. "offline" замість нас публікує брокер (MQTT Last Will),
+// коли зв'язок обривається.
+constexpr const char* STATUS_ONLINE = "{\"online\":true}";
+constexpr const char* STATUS_OFFLINE = "{\"online\":false}";
+
+void publishOnline() {
+  lastStatusAt = millis();
+  mqtt.publish((topicPrefix + "status").c_str(), STATUS_ONLINE, true);
+}
 
 void onMqttMessage(char* topic, byte* payload, unsigned int length) {
   if (!messageHandler) return;
@@ -39,16 +54,19 @@ void maintainMqtt() {
   static unsigned long lastAttempt = 0;
   if (mqtt.connected()) return;
   if (millis() - lastAttempt < Config::MQTT_RETRY_MS) return;
-  lastAttempt = millis();
 
   Serial.printf("Connecting MQTT %s:%u (%s)...", Config::MQTT_SERVER, Config::MQTT_PORT,
                 Config::MQTT_USE_TLS ? "TLS" : "plain");
-  bool ok = Config::MQTT_USER[0] ? mqtt.connect(Config::DEVICE_ID, Config::MQTT_USER, Config::MQTT_PASS)
-                                 : mqtt.connect(Config::DEVICE_ID);
+  const char* user = Config::MQTT_USER[0] ? Config::MQTT_USER : nullptr;
+  const char* pass = user ? Config::MQTT_PASS : nullptr;
+  bool ok = mqtt.connect(Config::DEVICE_ID, user, pass, (topicPrefix + "status").c_str(), 1, true, STATUS_OFFLINE);
+  lastAttempt = millis();  // після спроби: інакше довга невдала спроба одразу починала б наступну
   if (ok) {
     Serial.println("connected");
     mqtt.subscribe((topicPrefix + "cmd").c_str());
     mqtt.subscribe((topicPrefix + "bot").c_str());
+    connectedAt = millis();
+    publishOnline();
   } else {
     // rc=-2: немає з'єднання (адреса, порт, TLS); rc=4: неправильний логін/пароль; rc=5: немає дозволу
     Serial.print("failed rc=");
@@ -59,11 +77,26 @@ void maintainMqtt() {
     }
   }
 }
+
+// Повідомлення, що накопичилися без зв'язку: по одному за виклик
+void flushOutbox() {
+  if (outbox.empty() || !mqtt.connected()) return;
+  const OutboxMessage& m = outbox.front();
+  std::string payload = m.payload;
+  if (!hasTimestamp(payload)) {
+    uint32_t epoch = Net::epochTime();
+    if (epoch) payload = withTimestamp(payload, epoch - (millis() / 1000 - m.uptimeS));
+    else if (millis() - connectedAt < Config::NTP_WAIT_MS) return;  // час ось-ось синхронізується
+  }
+  std::string topic = std::string(topicPrefix.c_str()) + m.subtopic;
+  bool sent = mqtt.publish(topic.c_str(), reinterpret_cast<const uint8_t*>(payload.data()), payload.size(), false);
+  if (sent || mqtt.connected()) outbox.pop();  // не надіслано, а зв'язок є: завелике, повтор не допоможе
+}
 }  // namespace
 
 namespace Net {
 
-bool connectWifi(void (*onPortalStart)()) {
+bool connectWifi(void (*onPortalStart)(const char*)) {
 #ifdef WOKWI_SIM
   // У симуляторі Wokwi немає телефона для порталу WiFiManager,
   // тому підключаємося напряму до його віртуальної мережі.
@@ -77,12 +110,15 @@ bool connectWifi(void (*onPortalStart)()) {
   return ok;
 #else
   portalCallback = onPortalStart;
+  WiFi.mode(WIFI_STA);  // з увімкненим радіо esp_random() дає справді випадкові числа
+  snprintf(apPassword, sizeof(apPassword), "%08u", (unsigned)(esp_random() % 100000000u));
   WiFiManager wm;
   wm.setConfigPortalTimeout(Config::PORTAL_TIMEOUT_S);
   wm.setAPCallback([](WiFiManager*) {
-    if (portalCallback) portalCallback();
+    Serial.printf("WiFi portal: %s, password %s\n", Config::AP_NAME, apPassword);
+    if (portalCallback) portalCallback(apPassword);
   });
-  if (!wm.autoConnect(Config::AP_NAME)) {
+  if (!wm.autoConnect(Config::AP_NAME, apPassword)) {
     Serial.println("WiFi connect fail - continuing without WiFi");
     WiFi.mode(WIFI_STA);  // далі maintainWifi() пробуватиме підключитися у фоні
     return false;
@@ -99,12 +135,15 @@ void beginMqtt(MessageHandler handler) {
   topicPrefix = String(Config::TOPIC_ROOT) + "/" + Config::DEVICE_ID + "/";
   if (Config::MQTT_USE_TLS) {
     tlsClient.setCACert(MQTT_CA_CERTS);
+    tlsClient.setTimeout(Config::NET_TIMEOUT_S);  // у секундах
+    tlsClient.setHandshakeTimeout(Config::NET_TIMEOUT_S);
     mqtt.setClient(tlsClient);
   } else {
     mqtt.setClient(plainClient);
   }
   mqtt.setServer(Config::MQTT_SERVER, Config::MQTT_PORT);
-  mqtt.setBufferSize(512);  // стандартних 256 байт замало для JSON із запасом
+  mqtt.setSocketTimeout(Config::MQTT_SOCKET_TIMEOUT_S);
+  mqtt.setBufferSize(640);  // 512 байт JSON + топік
   mqtt.setCallback(onMqttMessage);
 }
 
@@ -118,11 +157,14 @@ uint32_t epochTime() {
   return now > Config::MIN_VALID_EPOCH ? (uint32_t)now : 0;
 }
 
-void loop() {
-  maintainWifi();
+void loop(bool allowConnect) {
+  if (allowConnect) maintainWifi();
   if (WiFi.status() != WL_CONNECTED) return;
-  maintainMqtt();
+  if (allowConnect) maintainMqtt();
+  if (!mqtt.connected()) return;
   mqtt.loop();
+  if (millis() - lastStatusAt >= Config::STATUS_REPUBLISH_MS) publishOnline();
+  flushOutbox();
 }
 
 bool wifiConnected() { return WiFi.status() == WL_CONNECTED; }
@@ -130,16 +172,20 @@ bool wifiConnected() { return WiFi.status() == WL_CONNECTED; }
 bool mqttConnected() { return mqtt.connected(); }
 
 bool publish(const char* subtopic, JsonDocument& doc) {
-  if (!(wifiConnected() && mqtt.connected())) {
-    Serial.println("MQTT not connected, skip publish");
-    return false;
-  }
   char buf[512];
   size_t n = serializeJson(doc, buf, sizeof(buf));
+  // Непорожня черга теж означає "в чергу": порядок подій має зберегтися
+  if (!(wifiConnected() && mqtt.connected()) || !outbox.empty()) {
+    Serial.printf("Queued %s : %s\n", subtopic, buf);
+    outbox.push(subtopic, std::string(buf, n), millis() / 1000);
+    return false;
+  }
   String topic = topicPrefix + subtopic;
   Serial.printf("Publishing to %s : %s\n", topic.c_str(), buf);
   // Перевантаження з uint8_t* і довжиною: повідомлення НЕ retained
-  return mqtt.publish(topic.c_str(), reinterpret_cast<const uint8_t*>(buf), n, false);
+  if (mqtt.publish(topic.c_str(), reinterpret_cast<const uint8_t*>(buf), n, false)) return true;
+  outbox.push(subtopic, std::string(buf, n), millis() / 1000);
+  return false;
 }
 
 void resetWifiSettings() {

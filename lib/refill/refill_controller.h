@@ -26,6 +26,7 @@ enum class RefillEvent {
   DryRun,       // насос працює, а рівень не росте: резервуар порожній
   Timeout,      // насос працює надто довго
   SensorError,  // датчик рівня не відповідає
+  Stalled,      // програма зависла під час доливу, насос вимкнув захист
 };
 
 struct RefillConfig {
@@ -54,6 +55,15 @@ class RefillController {
   RefillEvent requestStart(unsigned long now, const LevelSample& sample);
 
   RefillEvent stop(unsigned long now);
+
+  // Насос уже вимкнув незалежний захист (lib/pump_guard); reason — що саме сталося
+  RefillEvent interrupt(unsigned long now, RefillEvent reason);
+
+  // Заблокувати автодолив до ручного /refill (після аварійного перезапуску)
+  void lock() { state_ = RefillState::Error; }
+
+  // Ціль залежить від датчика: не кожен здатен виміряти майже повну пляшку
+  void setTarget(float percent) { config_.targetPercent = percent; }
 
   RefillState state() const { return state_; }
   bool pumpOn() const { return state_ == RefillState::Filling; }

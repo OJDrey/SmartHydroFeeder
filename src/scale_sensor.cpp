@@ -13,9 +13,17 @@ SensorParam ScaleSensor::param() {
 }
 
 bool ScaleSensor::readRaw(long& raw) {
-  // Без цієї перевірки бібліотека чекала б на HX711 вічно, якщо він не підключений
-  if (!hx_.wait_ready_timeout(Config::SCALE_READY_TIMEOUT_MS)) return false;
-  raw = hx_.read_average(Config::SCALE_SAMPLES);
+  // read() і read_average() бібліотеки чекають на HX711 вічно, тому тайм-аут потрібен
+  // перед кожним виміром: дріт може відпасти і посеред серії
+  long sum = 0;
+  for (uint8_t i = 0; i < Config::SCALE_SAMPLES; i++) {
+    unsigned long timeout = i == 0 ? Config::SCALE_READY_TIMEOUT_MS : Config::SCALE_SAMPLE_TIMEOUT_MS;
+    if (!hx_.wait_ready_timeout(timeout)) return false;
+    long value = hx_.read();
+    if (value >= Config::SCALE_RAW_MAX || value <= -Config::SCALE_RAW_MAX) return false;
+    sum += value;
+  }
+  raw = sum / Config::SCALE_SAMPLES;
   return true;
 }
 

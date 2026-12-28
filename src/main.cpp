@@ -6,12 +6,16 @@
 //   ultrasonic_sensor.* HC-SR04
 //   scale_sensor.*      тензодатчик з HX711
 //   lib/refill/         автомат доливу (чиста логіка, покрита тестами)
+//   lib/pump_guard/     незалежний захист насоса (чиста логіка, покрита тестами)
+//   lib/outbox/         черга повідомлень без зв'язку (чиста логіка, покрита тестами)
+//   pump.*              керування насосом і задача захисту
 //   buzzer.*            зумер
 //   button.*            кнопка з антибрязкотом
 //   screen.*            екрани OLED
 //   net.*               Wi-Fi і MQTT
 //   feeder.*            логіка поїлки
 #include <Arduino.h>
+#include <esp_task_wdt.h>
 
 #include "button.h"
 #include "config.h"
@@ -50,13 +54,15 @@ static void checkWifiReset() {
 void setup() {
   Serial.begin(115200);
   loadSettings();
-  Feeder::begin(levelSensor);  // першим ділом вимикає насос
+  Feeder::begin(levelSensor, button);  // першим ділом вимикає насос
   levelSensor.begin();
   button.begin();
 
   if (!Screen::begin()) {
-    Serial.println("OLED error");
-    for (;;) delay(1000);
+    // Лише брак пам'яті для кадру; від'єднаний дисплей роботі не заважає
+    Serial.println("OLED buffer allocation failed, restarting");
+    delay(1000);
+    ESP.restart();
   }
 
   if (button.isPressed()) checkWifiReset();
@@ -68,10 +74,15 @@ void setup() {
 
   if (wifiOk) Screen::showMain();
   else Screen::showError("WiFi connect fail");
+
+  // Якщо loop() зависне назавжди, плата перезапуститься. Вмикаємо після порталу Wi-Fi:
+  // він блокує setup() до 3 хв
+  esp_task_wdt_init(Config::LOOP_WATCHDOG_S, true);
+  enableLoopWDT();
 }
 
 void loop() {
-  Net::loop();
+  Net::loop(!Feeder::refilling());
 
   unsigned long now = millis();
   ButtonEvent event = button.poll(now);

@@ -6,8 +6,9 @@
 
 namespace Feeder {
 
-void begin(LevelSensor& sensor);
-void loop(unsigned long now);  // автозаміри, сторож бота, подвійне натискання
+void begin(LevelSensor& sensor, Button& button);
+void loop(unsigned long now);  // автозаміри, автодолив, подвійне натискання
+bool refilling();              // під час доливу не можна робити нічого, що надовго блокує loop()
 
 void measure(bool isAuto);
 void onButton(ButtonEvent event, unsigned long now);

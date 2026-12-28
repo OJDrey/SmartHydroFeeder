@@ -74,3 +74,9 @@ RefillEvent RefillController::stop(unsigned long now) {
   if (state_ != RefillState::Filling) return RefillEvent::None;
   return finish(now, RefillEvent::Stopped);
 }
+
+RefillEvent RefillController::interrupt(unsigned long now, RefillEvent reason) {
+  if (state_ != RefillState::Filling) return RefillEvent::None;
+  if (reason == RefillEvent::FloatStop || reason == RefillEvent::Stopped) return finish(now, reason);
+  return fail(now, reason);
+}
