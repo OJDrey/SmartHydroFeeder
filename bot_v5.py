@@ -58,6 +58,8 @@ OUTBOX_SIZE = 200
 RETRY_MIN_S = 2
 RETRY_MAX_S = 60
 LATE_AFTER_S = 60  # доставлене пізніше отримує позначку з часом події
+# Пристрій оновлює свій статус раз на хвилину, тому коротші розриви не турбують власника
+OFFLINE_NOTIFY_S = 120
 # Межі інтервалу з прошивки (config.h). Значення поза ними пристрій ігнорує без повідомлення
 INTERVAL_MIN_MIN = 0.1
 INTERVAL_MAX_MIN = 10080
@@ -85,9 +87,12 @@ except AttributeError:
 outbox = queue.Queue(maxsize=OUTBOX_SIZE)  # (текст, час створення)
 
 
-def send(text):
-    """Ставить повідомлення власнику в чергу. Потік MQTT не чекає на Telegram."""
-    item = (text, time.time())
+def send(text, ts=None):
+    """Ставить повідомлення власнику в чергу. Потік MQTT не чекає на Telegram.
+
+    ts — коли сталася подія: пристрій без зв'язку теж надсилає повідомлення із запізненням.
+    """
+    item = (text, ts or time.time())
     while True:
         try:
             outbox.put_nowait(item)
@@ -156,10 +161,38 @@ def send_request(message, payload, text):
                               "Якщо це повторюється, перевірте годинник комп'ютера з ботом")
         return
     if publish_cmd(payload):
+        if device.online is False:
+            text = f"⚠️ Пристрій не в мережі щонайменше з {fmt_time(device.since)}. Команда, найімовірніше, не виконається"
         bot.reply_to(message, text)
     else:
         log.warning("Команду не надіслано, немає зв'язку з MQTT: %s", payload)
         bot.reply_to(message, "❌ Немає зв'язку з MQTT-брокером. Команду НЕ надіслано, спробуйте пізніше")
+
+
+class DeviceStatus:
+    """Чи пристрій у мережі: retained-топік status, "offline" публікує брокер (MQTT Last Will)."""
+
+    def __init__(self):
+        self.online = None  # None — невідомо (стара прошивка не має топіка status)
+        self.since = time.time()
+        self.notified = False
+
+    def update(self, online):
+        if online != self.online:
+            self.online = online
+            self.since = time.time()
+
+    def check(self):
+        """Повідомити власника про тривалу втрату зв'язку або його відновлення."""
+        if self.online is False and not self.notified and time.time() - self.since > OFFLINE_NOTIFY_S:
+            self.notified = True
+            send(f"📴 Пристрій не в мережі щонайменше з {fmt_time(self.since)}. Перевірте живлення і Wi-Fi")
+        elif self.online and self.notified:
+            self.notified = False
+            send("🟢 Пристрій знову в мережі")
+
+
+device = DeviceStatus()
 
 
 def event_time(j):
@@ -226,6 +259,12 @@ def format_setting_message(j):
         return f"⚙️ Висоту пляшки змінено: {j['set_height']:.0f} см"
     if "set_capacity_ml" in j:
         return f"⚙️ Об'єм пляшки змінено: {j['set_capacity_ml']:.0f} мл"
+    if "interval_min" in j:
+        return f"⚙️ Інтервал замірів змінено: {j['interval_min']:g} хв"
+    if "auto_enabled" in j:
+        return f"⚙️ Автоматичні заміри {'увімкнено' if j['auto_enabled'] else 'вимкнено'}"
+    if "refill_auto" in j:
+        return f"⚙️ Автодолив {'увімкнено' if j['refill_auto'] else 'вимкнено'}"
     return None
 
 
@@ -238,6 +277,24 @@ REFILL_MESSAGES = {
     "dry_run": "🚨 Насос працює, а вода не прибуває. Перевірте резервуар! Автодолив заблоковано до /refill",
     "timeout": "🚨 Насос працював надто довго і зупинений. Автодолив заблоковано до /refill",
     "sensor_error": "🚨 Долив зупинено: помилка датчика рівня. Автодолив заблоковано до /refill",
+    "stalled": "🚨 Пристрій завис під час доливу, захист вимкнув насос. Автодолив заблоковано до /refill",
+}
+
+# Тексти помилок прошивки (feeder.cpp, *_sensor.cpp). Невідомі показуються як є
+ERROR_MESSAGES = {
+    "HX711 not responding": "Ваги не відповідають: перевірте з'єднання HX711",
+    "Bottle removed?": "Схоже, пляшку знято з ваг",
+    "Overload": "Вага завелика: перевірте об'єм (/capacity) і тарування (/tare)",
+    "No echo": "Ультразвуковий датчик не отримує відлуння",
+    "Too close (<2cm)": "Вода або перешкода ближче ніж за 2 см від датчика",
+    "Too far (>5m)": "Ультразвуковий датчик показує понад 5 м",
+    "Farther than bottle bottom": "Відстань більша за висоту пляшки: пляшку чи датчик зміщено",
+    "Setting value out of range": "Значення поза допустимими межами, налаштування не змінено",
+    "This setting is not used by the installed sensor": "Встановлений датчик не використовує це налаштування",
+    "Stop the refill first": "Спершу зупиніть долив: /stop",
+    "Tare failed (not supported or sensor not responding)": "Тарування не вдалося: ваги не відповідають або не встановлені",
+    "Calibration failed (tare first, then put a known weight)": "Калібрування не вдалося: спершу /tare, потім поставте вантаж",
+    "Restarted after failure, auto refill locked": "Пристрій перезапустився після збою. Автодолив заблоковано до /refill",
 }
 
 
@@ -257,6 +314,8 @@ def on_connect(client, userdata, flags, rc, properties=None):  # сигнату�
         client.publish(f"{TOPIC}/{sub}", b"", retain=True)
     for sub in SUBTOPICS:
         client.subscribe(f"{TOPIC}/{sub}")
+    # Окремо від SUBTOPICS: retained-копію статусу стирати не можна, це поточний стан
+    client.subscribe(f"{TOPIC}/status")
 
 
 def on_connect_fail(client, userdata):
@@ -273,8 +332,9 @@ def store(save, *args):
 
 
 def on_message(client, userdata, msg):
-    # Retained-повідомлення — це збережена брокером стара копія, а не нова подія
-    if msg.retain or not msg.payload:
+    kind = msg.topic.rsplit("/", 1)[-1]
+    # Retained-повідомлення — це збережена брокером стара копія, а не нова подія (крім статусу)
+    if not msg.payload or (msg.retain and kind != "status"):
         return
     try:
         payload = msg.payload.decode("utf-8")
@@ -284,42 +344,45 @@ def on_message(client, userdata, msg):
         return
     if not isinstance(j, dict):
         return
+    if kind == "status":
+        device.update(bool(j.get("online")))
+        return
     log.info("MQTT %s %s", msg.topic, payload)
+    device.update(True)
 
-    kind = msg.topic.rsplit("/", 1)[-1]
-    device = j.get("device_id", DEVICE_ID)
+    device_id = j.get("device_id", DEVICE_ID)
 
     try:
         ts = event_time(j)
         if kind == "measure":
-            store(storage.add_measurement, ts, device, j.get("source"), j.get("volume_ml"),
+            store(storage.add_measurement, ts, device_id, j.get("source"), j.get("volume_ml"),
                   j.get("level_percent"), j.get("dist_cm"))
             # Автоматичні заміри лише зберігаються, щоб не засипати чат повідомленнями
             if j.get("source") != "auto":
-                send(format_measure_message(j))
+                send(format_measure_message(j), ts)
 
         elif kind == "alert":
-            store(storage.add_event, ts, device, "alert", j.get("triggered_by"))
+            store(storage.add_event, ts, device_id, "alert", j.get("triggered_by"))
             title = "🚨 Автоматичний замір: низький рівень води!" if j.get("triggered_by") == "auto" else "🚨 Тривога"
-            send(title + "\n" + format_measure_message(j))
+            send(title + "\n" + format_measure_message(j), ts)
 
         elif kind == "refill":
             event = j.get("event", "?")
-            store(storage.add_event, ts, device, "refill", event)
+            store(storage.add_event, ts, device_id, "refill", event)
             text = REFILL_MESSAGES.get(event, f"Долив: {event}")
             if j.get("level_percent") is not None:
                 text += f"\n💧 Рівень: {j['level_percent']:.1f}%"
-            send(text)
+            send(text, ts)
 
         elif kind == "setting":
             text = format_setting_message(j)
             if text:
-                send(text)
+                send(text, ts)
 
         elif kind == "error":
             err = j.get("error", "Unknown error")
-            store(storage.add_event, ts, device, "error", err)
-            send(f"❗️ Помилка пристрою {device}:\n{err}\n⏱ {fmt_time(ts)}")
+            store(storage.add_event, ts, device_id, "error", err)
+            send(f"❗️ Помилка пристрою {device_id}:\n{ERROR_MESSAGES.get(err, err)}\n⏱ {fmt_time(ts)}", ts)
     except Exception:
         # Збій обробки одного повідомлення не повинен зупиняти отримання наступних
         log.exception("Помилка обробки повідомлення %s", msg.topic)
@@ -332,6 +395,7 @@ def heartbeat_loop():
         result = client.publish(f"{TOPIC}/bot", payload)
         if result.rc != mqtt.MQTT_ERR_SUCCESS:
             log.warning("Heartbeat не надіслано, rc=%s", result.rc)
+        device.check()
         time.sleep(10)
 
 
@@ -356,10 +420,10 @@ HELP = """Команди SmartHydroFeeder:
 /measure — виміряти рівень зараз
 /stats — споживання за тиждень, /stats day — за добу
 /refill — долити зараз, /stop — зупинити насос
-/refillon, /refilloff — автодолив
+/refillon, /refilloff — автодолив (/refilloff зупиняє і поточний долив)
 /autoon, /autooff — автоматичні заміри
 /interval 10 — інтервал замірів, хв
-/capacity 500 — об'єм пляшки, мл (ваги)
+/capacity 80 — об'єм пляшки, мл (ваги)
 /setheight 20 — висота пляшки, см (ультразвук)
 /tare, /calibrate 200 — налаштування ваг"""
 
@@ -428,7 +492,7 @@ def interval_cmd(message):
 def capacity_cmd(message):
     ml = command_arg(message)
     if ml is None:
-        bot.reply_to(message, "Використання: /capacity 500  (в мілілітрах)")
+        bot.reply_to(message, "Використання: /capacity 80  (в мілілітрах)")
         return
     send_request(message, {"set_capacity_ml": ml}, f"Запит надіслано: об'єм пляшки {ml:.0f} мл")
 

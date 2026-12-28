@@ -43,6 +43,9 @@ class BotTest(unittest.TestCase):
             patcher = patch.object(target, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
+        patcher = patch.object(bot_v5, "device", bot_v5.DeviceStatus())
+        self.device = patcher.start()
+        self.addCleanup(patcher.stop)
         self.client.is_connected.return_value = True
         self.client.publish.return_value.rc = 0
 
@@ -106,6 +109,40 @@ class BotTest(unittest.TestCase):
         bot_v5.on_message(None, None, mqtt_message("measure", json.dumps({"source": "auto", "volume_ml": 60})))
         self.storage.add_measurement.assert_called_once()
         self.assertTrue(bot_v5.outbox.empty())
+
+    def test_offline_device_is_reported_once(self):
+        offline = mqtt_message("status", '{"online": false}')
+        offline.retain = True  # саме так статус приходить одразу після підписки
+        bot_v5.on_message(None, None, offline)
+        self.device.check()
+        self.assertTrue(bot_v5.outbox.empty())  # короткий розрив
+        self.device.since -= 600
+        self.device.check()
+        self.device.check()
+        self.assertIn("не в мережі", bot_v5.outbox.get_nowait()[0])
+        self.assertTrue(bot_v5.outbox.empty())
+        bot_v5.stop_cmd(message("/stop"))
+        self.assertIn("не в мережі", self.reply())
+        self.client.publish.assert_called_once()  # команду все одно надіслано
+        bot_v5.on_message(None, None, mqtt_message("status", '{"online": true}'))
+        self.device.check()
+        self.assertIn("знову в мережі", bot_v5.outbox.get_nowait()[0])
+
+    def test_status_is_not_wiped_on_connect(self):
+        bot_v5.on_connect(self.client, None, None, 0)
+        self.assertNotIn("smartfeeder/test/status", [c.args[0] for c in self.client.publish.call_args_list])
+        self.client.subscribe.assert_any_call("smartfeeder/test/status")
+
+    def test_setting_confirmations(self):
+        for payload, expected in (({"interval_min": 0.5}, "0.5 хв"), ({"auto_enabled": False}, "вимкнено"),
+                                  ({"refill_auto": True}, "Автодолив увімкнено"), ({"set_capacity_ml": 80}, "80 мл")):
+            bot_v5.on_message(None, None, mqtt_message("setting", json.dumps(payload)))
+            self.assertIn(expected, bot_v5.outbox.get_nowait()[0])
+
+    def test_delayed_device_event_keeps_its_time(self):
+        ts = int(time.time()) - 3600
+        bot_v5.on_message(None, None, mqtt_message("refill", json.dumps({"event": "done", "timestamp": ts})))
+        self.assertEqual(bot_v5.outbox.get_nowait()[1], ts)
 
     @staticmethod
     def api_error(code, **extra):
